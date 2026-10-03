@@ -17,6 +17,7 @@ This is a very simple minor mode for formatting OpenSCAD code. Primarily, it:
   - [[#manual-installation][Manual installation]]
 - [[#usage][Usage]]
 - [[#customization][Customization]]
+- [[#tests][Tests]]
 #+END_QUOTE
 
 * Requirements
@@ -71,3 +72,46 @@ Add the downloaded directory to the load path:
 * Customization
 - =scad-prettify-formatters=: Add or remove specific formatters.
 - =scad-prettify-regexp-replacement-rules=: Customize rules for regexp-based formatting.
+- =scad-prettify-format-plists=: Enable one key/value pair per line for
+  string-keyed property lists (disabled by default).
+
+To enable property-list formatting in either =scad-mode= or =scad-ts-mode=:
+
+#+begin_src elisp :eval no
+(setq scad-prettify-format-plists t)
+#+end_src
+
+The heuristic recognizes lists with at least two pairs, an even number of
+elements, and literal strings in every key position. Values can be expressions
+or nested lists. For example:
+
+#+begin_src scad
+options = ["enabled", true,
+           "size", concat(dims, [t]),
+           "nested", ["access_d", access_d,
+                      "offset", offset]];
+#+end_src
+
+When the source buffer has an OpenSCAD tree-sitter parser, as in =scad-ts-mode=,
+the formatter uses the grammar's literal-list nodes and rejects syntax errors,
+ranges, and list comprehensions. Otherwise it scans balanced expressions using
+the syntax table; this fallback is a heuristic, not a full syntax validator.
+Neither method can distinguish an ordinary list of strings from a property list
+if it has the same shape. Comments are preserved and may keep a key and its
+value on separate lines. Trailing commas are preserved by the plist formatter.
+
+The option can also be set buffer-locally. If you have customized
+=scad-prettify-formatters=, append =scad-prettify-align-plists= after the other
+indentation and alignment functions. It is included in the default list.
+
+* Tests
+
+Run the ERT suite with =scad-mode= available on the load path:
+
+#+begin_src shell
+emacs -Q --batch -L /path/to/scad-mode -L . \
+  -l test/scad-prettify-test.el -f ert-run-tests-batch-and-exit
+#+end_src
+
+Tree-sitter tests run when the OpenSCAD grammar is installed; otherwise those
+tests are skipped.

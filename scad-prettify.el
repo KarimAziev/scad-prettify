@@ -1,6 +1,6 @@
 ;;; scad-prettify.el --- Prettify scad code -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2025 Karim Aziiev <karim.aziiev@gmail.com>
+;; Copyright (C) 2025-2026 Karim Aziiev <karim.aziiev@gmail.com>
 
 ;; Author: Karim Aziiev <karim.aziiev@gmail.com>
 ;; URL: https://github.com/KarimAziev/scad-prettify
@@ -53,6 +53,28 @@
 
 (require 'scad-mode)
 (require 'project)
+(require 'treesit)
+
+(defgroup scad-prettify nil
+  "Formatting OpenSCAD code."
+  :group 'scad)
+
+(defcustom scad-prettify-format-plists nil
+  "Whether to format string-keyed property lists with one pair per line.
+Recognize literal lists with at least two key/value pairs, an even number
+of elements, and a literal string in every key position.  Values may be
+arbitrary expressions, including nested property lists.  Ordinary string
+lists can also match this heuristic, so it is disabled by default.
+
+Use an existing OpenSCAD tree-sitter parser when available, otherwise use
+the buffer's syntax table to scan elements.  Ranges and list comprehensions
+are not property lists.  Comments are preserved, even when they prevent a
+key and its value from sharing a line.
+
+Requires `scad-prettify-align-plists' in `scad-prettify-formatters'."
+  :type 'boolean
+  :safe #'booleanp
+  :group 'scad-prettify)
 
 (defcustom scad-prettify-regexp-replacement-rules `((re-search-forward
                                                      ,(rx (seq "\n"
@@ -274,7 +296,8 @@ when negated), then that candidate match is rejected and skipped."
                                       scad-prettify-align-args
                                       scad-prettify-indent-buffer-ignore-comments
                                       scad-prettify-align-variables
-                                      scad-prettify-sort-imports)
+                                      scad-prettify-sort-imports
+                                      scad-prettify-align-plists)
   "List of functions to format SCAD code, such as adjusting braces and alignment.
 
 Each function in the list should take no arguments and perform a specific
@@ -647,7 +670,7 @@ END."
                                  outputfile)
             (narrow-to-region beg end)
             (scad-prettify--apply-rcs-patch patchbuf)
-            (move-to-column col t)))
+            (move-to-column col)))
       (kill-buffer patchbuf)
       (delete-file outputfile))))
 
@@ -802,6 +825,166 @@ defaults to nil."
               (scad-prettify--forward-whitespace))
             (scad-prettify--align-args-at-point)))))))
 
+(defun scad-prettify--openscad-parser ()
+  "Return an existing OpenSCAD parser in the current buffer, if any."
+  (and (treesit-available-p)
+       (seq-find (lambda (parser)
+                   (eq (treesit-parser-language parser) 'openscad))
+                 (treesit-parser-list))))
+
+(defun scad-prettify--treesit-list-elements (beg end parser)
+  "Return element bounds for a literal list from BEG to END using PARSER.
+Return nil for syntax errors, ranges, or lists containing comprehensions."
+  (let ((node (treesit-node-on beg end parser t))
+        elements)
+    (when (and (equal (treesit-node-type node) "list")
+               (= beg (treesit-node-start node))
+               (= end (treesit-node-end node))
+               (not (treesit-node-check node 'has-error)))
+      (catch 'invalid
+        (dolist (child (treesit-node-children node t))
+          (unless (treesit-node-check child 'extra)
+            (when (member (treesit-node-type child)
+                          '("each" "list_comprehension"))
+              (throw 'invalid nil))
+            (push (cons (treesit-node-start child) (treesit-node-end child))
+                  elements)))
+        (nreverse elements)))))
+
+(defun scad-prettify--scan-list-elements (beg end)
+  "Return element bounds for the list from BEG to END using syntax scanning.
+Skip nested expressions and comments.  Reject empty elements, ranges,
+unbalanced ternaries, and top-level comprehension keywords."
+  (save-excursion
+    (goto-char (1+ beg))
+    (catch 'invalid
+      (let (elements start finish (ternaries 0))
+        (while (< (point) (1- end))
+          (forward-comment (point-max))
+          (when (< (point) (1- end))
+            (unless start (setq start (point)))
+            (cond
+             ((eq (char-after) ?,)
+              (unless (and finish (zerop ternaries))
+                (throw 'invalid nil))
+              (push (cons start finish) elements)
+              (setq start nil finish nil)
+              (forward-char))
+             (t
+              (cond
+               ((memq (char-after) '(?\" ?\( ?\[ ?\{))
+                (goto-char (scan-sexps (point) 1)))
+               ((looking-at "\\_<\\(?:each\\|for\\|if\\)\\_>")
+                (throw 'invalid nil))
+               ((eq (char-after) ?\;)
+                (throw 'invalid nil))
+               ((eq (char-after) ??)
+                (setq ternaries (1+ ternaries))
+                (forward-char))
+               ((eq (char-after) ?:)
+                (when (zerop ternaries) (throw 'invalid nil))
+                (setq ternaries (1- ternaries))
+                (forward-char))
+               (t (forward-char)))
+              (setq finish (point))))))
+        (unless (and (= (point) (1- end)) (zerop ternaries))
+          (throw 'invalid nil))
+        (when finish (push (cons start finish) elements))
+        (nreverse elements)))))
+
+(defun scad-prettify--plist-elements-p (elements)
+  "Return non-nil if ELEMENTS are at least two literal-string-keyed pairs."
+  (and (>= (length elements) 4)
+       (zerop (% (length elements) 2))
+       (save-excursion
+         (catch 'invalid
+           (while elements
+             (goto-char (caar elements))
+             (unless (and (eq (char-after) ?\")
+                          (= (scan-sexps (point) 1) (cdar elements)))
+               (throw 'invalid nil))
+             (setq elements (cddr elements)))
+           t))))
+
+(defun scad-prettify--plist-whitespace (beg end replacement)
+  "Replace whitespace from BEG to END with REPLACEMENT, preserving comments."
+  (when (string-match-p "\\`[ \t\r\n]*\\'"
+                        (buffer-substring-no-properties beg end))
+    (goto-char beg)
+    (delete-region beg end)
+    (insert replacement)))
+
+(defun scad-prettify--align-plist (beg end elements)
+  "Align a property list from BEG to END with element bounds ELEMENTS.
+Apply whitespace edits backwards so element positions remain valid."
+  (let ((column (save-excursion
+                  (goto-char (1+ beg))
+                  (if (string-match-p
+                       "\\`[ \t\r\n]*\\'"
+                       (buffer-substring-no-properties (point)
+                                                       (caar elements)))
+                      (current-column)
+                    (goto-char (caar elements))
+                    (current-column))))
+        (previous (1+ beg))
+        (index 0)
+        edits)
+    (dolist (element elements)
+      (let ((start (car element)))
+        (if (zerop index)
+            (push (list previous start "") edits)
+          (goto-char previous)
+          (forward-comment (point-max))
+          ;; The comma belongs to the preceding element.  Keep comments
+          ;; on either side of it in their original order.
+          (when (eq (char-after) ?,)
+            (forward-char)
+            (let ((gap (point)))
+              (if (zerop (% index 2))
+                  (progn
+                    (goto-char start)
+                    (skip-chars-backward " \t\r\n" gap)
+                    (push (list (point) start
+                                (concat "\n" (make-string column ?\s)))
+                          edits))
+                (push (list gap start " ") edits)))))
+        (setq previous (cdr element)
+              index (1+ index))))
+    (goto-char previous)
+    (forward-comment (point-max))
+    (when (eq (char-after) ?,)
+      (forward-char)
+      (setq previous (point)))
+    (push (list previous (1- end) "") edits)
+    (dolist (edit edits)
+      (apply #'scad-prettify--plist-whitespace edit))))
+
+(defun scad-prettify-align-plists ()
+  "Format property lists when `scad-prettify-format-plists' is non-nil.
+Align keys below the first key, including in nested property lists.
+Run this after other indentation and alignment formatters."
+  (when scad-prettify-format-plists
+    (save-excursion
+      (save-match-data
+        (goto-char (point-min))
+        (let ((parser (scad-prettify--openscad-parser)))
+          (while (search-forward "[" nil t)
+            (let ((beg (1- (point))))
+              (unless (scad-prettify--inside-string-or-comment-p)
+                (condition-case nil
+                    (when-let* ((end (scan-sexps beg 1))
+                                (elements
+                                 (if parser
+                                     (scad-prettify--treesit-list-elements
+                                      beg end parser)
+                                   (scad-prettify--scan-list-elements beg end))))
+                      (when (scad-prettify--plist-elements-p elements)
+                        (scad-prettify--align-plist beg end elements)))
+                  (scan-error nil))
+                ;; Visit nested lists after formatting their parent, so
+                ;; their opening brackets already have their final columns.
+                (goto-char (1+ beg))))))))))
+
 (defun scad-prettify-sort-imports ()
   "Sort and deduplicate include/use statements, replacing the import block."
   (save-excursion
@@ -903,11 +1086,16 @@ defaults to nil."
   "Format the buffer by adjusting braces, aligning variables, and indenting."
   (interactive)
   (let* ((buff (current-buffer))
+         (format-plists scad-prettify-format-plists)
+         (use-parser (and format-plists (scad-prettify--openscad-parser)))
          (result (with-temp-buffer
                    (insert-buffer-substring buff)
                    (let ((scad-mode-hook nil))
                      (scad-mode)
                      (hack-local-variables)
+                     (setq-local scad-prettify-format-plists format-plists)
+                     (when use-parser
+                       (treesit-parser-create 'openscad))
                      (let ((indent-tabs-mode nil)
                            (inhibit-message t))
                        (scad-prettify--format-by-regex)
