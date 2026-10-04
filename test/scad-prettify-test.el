@@ -144,5 +144,60 @@
                  (scad-prettify-test--format
                   scad-prettify-test--example nil t)))))))
 
+(ert-deftest scad-prettify-project-counts-equal-length-changes ()
+  (dolist (state '(unvisited visited modified))
+    (let* ((input "use <z.scad>;\nuse <a.scad>;\n")
+           (expected "use <a.scad>;\nuse <z.scad>;\n")
+           (file (make-temp-file "scad-prettify-test-" nil ".scad" input))
+           (buffer (unless (eq state 'unvisited)
+                     (find-file-noselect file))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'scad-prettify--project-scad-files)
+                     (lambda (_project) (list file))))
+            (when (eq state 'modified)
+              (with-current-buffer buffer
+                (goto-char (point-max))
+                (insert "// Unsaved edit\n")))
+            (should (equal (scad-prettify--apply-on-every-project-file
+                            nil #'scad-prettify-sort-imports)
+                           (list file)))
+            (when buffer
+              (with-current-buffer buffer
+                (should (equal (buffer-string)
+                               (if (eq state 'modified)
+                                   (concat expected "// Unsaved edit\n")
+                                 expected)))
+                (should (eq (buffer-modified-p) (eq state 'modified)))))
+            (with-temp-buffer
+              (insert-file-contents file)
+              (should (equal (buffer-string)
+                             (if (eq state 'modified) input expected))))
+            (should-not (scad-prettify--apply-on-every-project-file
+                         nil #'scad-prettify-sort-imports)))
+        (when buffer
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))
+        (delete-file file)))))
+
+(ert-deftest scad-prettify-project-ignores-restored-text ()
+  (dolist (visited '(nil t))
+    (let* ((input "cube(1);\n")
+           (file (make-temp-file "scad-prettify-test-" nil ".scad" input))
+           (buffer (and visited (find-file-noselect file))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'scad-prettify--project-scad-files)
+                     (lambda (_project) (list file))))
+            (should-not
+             (scad-prettify--apply-on-every-project-file
+              nil (lambda ()
+                    (goto-char (point-max))
+                    (insert " ")
+                    (delete-char -1))))
+            (with-temp-buffer
+              (insert-file-contents file)
+              (should (equal (buffer-string) input))))
+        (when buffer (kill-buffer buffer))
+        (delete-file file)))))
+
 (provide 'scad-prettify-test)
 ;;; scad-prettify-test.el ends here

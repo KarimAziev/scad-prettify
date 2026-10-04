@@ -1050,36 +1050,83 @@ Run this after other indentation and alignment formatters."
                                        rep))
             sorted))))))
 
-(defun scad-prettify-sort-project-imports ()
-  "Sort imports in all .scad files in the current project, saving changes."
-  (interactive)
-  (let* ((project (ignore-errors (project-current)))
-         (files (scad-prettify--project-scad-files project))
-         (project-dir (if project
-                          (scad-prettify--project-name project)
-                        default-directory))
-         (file))
-    (sit-for 0.01)
-    (while (setq file (pop files))
-      (setq file (expand-file-name file))
-      (let ((shortname (substring-no-properties
-                        file
-                        (length project-dir)))
-            (buff (get-file-buffer file)))
-        (message "Checking %s" shortname)
-        (if (buffer-live-p buff)
-            (with-current-buffer buff
-              (let ((buff-modified (buffer-modified-p)))
-                (scad-prettify-sort-imports)
-                (unless buff-modified
-                  (save-buffer))))
-          (with-temp-buffer
-            (insert-file-contents file)
-            (let ((scad-mode-hook nil))
-              (scad-mode))
-            (when (scad-prettify-sort-imports)
-              (write-region nil nil file nil nil))))
-        (sit-for 0.01)))))
+;;;###autoload
+(defun scad-prettify-sort-project-imports (&optional project)
+  "Sort imports in all .scad files in the PROJECT."
+  (interactive (list (ignore-errors
+                       (project-current))))
+  (let ((updated-files (scad-prettify--apply-on-every-project-file
+                        (or project
+                            (ignore-errors
+                              (project-current)))
+                        #'scad-prettify-sort-imports
+                        "Formatting")))
+    (unless noninteractive
+      (message "Formatted %d files" (length updated-files)))))
+
+(defun scad-prettify--apply-on-every-project-file (project fn &optional
+                                                           reporter-or-message)
+  "Apply FN to each PROJECT SCAD file and return files whose text changed.
+
+Save changed files unless their visiting buffers already had unsaved edits.
+
+Argument PROJECT is a project object used to collect .scad files.
+
+Argument FN is a nullary function applied in each .scad file buffer.
+
+Optional argument REPORTER-OR-MESSAGE is a progress reporter or
+message string."
+  (let ((files (scad-prettify--project-scad-files project))
+        (updated-files))
+    (dolist-with-progress-reporter (file files)
+        (or reporter-or-message "")
+      (when (file-exists-p file)
+        (setq file (expand-file-name file))
+        (let ((buff (get-file-buffer file)))
+          (if (buffer-live-p buff)
+              (with-current-buffer buff
+                (let ((buff-modified (buffer-modified-p))
+                      (before (buffer-substring-no-properties (point-min)
+                                                              (point-max))))
+                  (funcall fn)
+                  (unless buff-modified
+                    (save-buffer))
+                  (unless (equal before
+                                 (buffer-substring-no-properties (point-min)
+                                                                 (point-max)))
+                    (push file updated-files))))
+            (with-temp-buffer
+              (insert-file-contents file)
+              (set-buffer-modified-p nil)
+              (let ((before (buffer-substring-no-properties (point-min)
+                                                           (point-max))))
+                (let ((scad-mode-hook nil))
+                  (scad-mode))
+                (funcall fn)
+                (unless (equal before
+                               (buffer-substring-no-properties (point-min)
+                                                               (point-max)))
+                  (write-region nil nil file nil nil)
+                  (push file updated-files)))))
+          (sit-for 0.001))))
+    updated-files))
+
+
+;;;###autoload
+(defun scad-prettify-format-project-files (&optional project)
+  "Format all SCAD files in the current PROJECT and report the count.
+
+Optional argument PROJECT is a project object whose .scad files are
+formatted; it defaults to the current PROJECT when available."
+  (interactive (list (ignore-errors
+                       (project-current))))
+  (let ((updated-files (scad-prettify--apply-on-every-project-file
+                        (or project
+                            (ignore-errors
+                              (project-current)))
+                        #'scad-prettify-buffer
+                        "Formatting")))
+    (message "Formatted %d files" (length updated-files))))
 
 ;;;###autoload
 (defun scad-prettify-buffer ()
@@ -1101,9 +1148,10 @@ Run this after other indentation and alignment formatters."
                        (scad-prettify--format-by-regex)
                        (run-hooks 'scad-prettify-formatters)))
                    (buffer-string))))
-    (unless (string= (buffer-substring-no-properties (point-min)
-                                                     (point-max))
-                     result)
+    (unless
+        (string= (buffer-substring-no-properties (point-min)
+                                                 (point-max))
+                 result)
       (scad-prettify--apply-patch
        (point-min)
        (point-max) result))))
