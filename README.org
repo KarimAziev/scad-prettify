@@ -71,6 +71,12 @@ Add the downloaded directory to the load path:
 
 * Customization
 - =scad-prettify-formatters=: Add or remove specific formatters.
+- =scad-prettify-formatting-mode=: Select the indentation engine. The default,
+  =auto=, uses =scad-ts-mode= when the package and OpenSCAD tree-sitter grammar
+  are available, and falls back to =scad-mode=. Set it to =scad-mode= to use
+  CC Mode explicitly, or =scad-ts-mode= to require tree-sitter. This applies
+  to individual buffers and project formatting. Tree-sitter indentation
+  preserves the source buffer's =scad-ts-indent-offset=.
 - =scad-prettify-regexp-replacement-rules=: Customize rules for regexp-based formatting.
 - =scad-prettify-format-plists=: Enable one key/value pair per line for
   string-keyed property lists (disabled by default).
@@ -92,10 +98,11 @@ options = ["enabled", true,
                       "offset", offset]];
 #+end_src
 
-When the source buffer has an OpenSCAD tree-sitter parser, as in =scad-ts-mode=,
-the formatter uses the grammar's literal-list nodes and rejects syntax errors,
-ranges, and list comprehensions. Otherwise it scans balanced expressions using
-the syntax table; this fallback is a heuristic, not a full syntax validator.
+When the formatting engine uses tree-sitter, or the source buffer has an
+OpenSCAD tree-sitter parser, the formatter uses the grammar's literal-list
+nodes and rejects syntax errors, ranges, and list comprehensions. Otherwise
+it scans balanced expressions using the syntax table; this fallback is a
+heuristic, not a full syntax validator.
 Neither method can distinguish an ordinary list of strings from a property list
 if it has the same shape. Comments are preserved and may keep a key and its
 value on separate lines. Trailing commas are preserved by the plist formatter.
@@ -114,4 +121,5 @@ emacs -Q --batch -L /path/to/scad-mode -L . \
 #+end_src
 
 Tree-sitter tests run when the OpenSCAD grammar is installed; otherwise those
-tests are skipped.
+tests are skipped. To include indentation integration tests, also add
+=-L /path/to/scad-ts-mode= to the command.

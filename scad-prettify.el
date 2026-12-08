@@ -55,9 +55,23 @@
 (require 'project)
 (require 'treesit)
 
+(declare-function scad-ts-mode "scad-ts-mode")
+(defvar scad-ts-indent-offset)
+
 (defgroup scad-prettify nil
   "Formatting OpenSCAD code."
   :group 'scad)
+
+(defcustom scad-prettify-formatting-mode 'auto
+  "Major mode used to indent temporary formatting buffers.
+With `auto', use `scad-ts-mode' when it and the OpenSCAD tree-sitter
+grammar are available; otherwise use `scad-mode'.  This selection
+also applies to project formatting.  An explicit `scad-ts-mode'
+selection requires both the mode and grammar."
+  :type '(choice (const :tag "Automatic" auto)
+                 (const :tag "Tree-sitter" scad-ts-mode)
+                 (const :tag "CC Mode" scad-mode))
+  :group 'scad-prettify)
 
 (defcustom scad-prettify-format-plists nil
   "Whether to format string-keyed property lists with one pair per line.
@@ -1128,25 +1142,42 @@ formatted; it defaults to the current PROJECT when available."
                         "Formatting")))
     (message "Formatted %d files" (length updated-files))))
 
+(defun scad-prettify--formatting-mode ()
+  "Return the major mode selected by `scad-prettify-formatting-mode'."
+  (if (eq scad-prettify-formatting-mode 'scad-mode)
+      'scad-mode
+    (if (and (treesit-available-p)
+             (treesit-language-available-p 'openscad)
+             (require 'scad-ts-mode nil t))
+        'scad-ts-mode
+      (if (eq scad-prettify-formatting-mode 'scad-ts-mode)
+          (user-error "Formatting requires scad-ts-mode and the OpenSCAD grammar")
+        'scad-mode))))
+
 ;;;###autoload
 (defun scad-prettify-buffer ()
   "Format the buffer by adjusting braces, aligning variables, and indenting."
   (interactive)
   (let* ((buff (current-buffer))
+         (mode (scad-prettify--formatting-mode))
+         (ts-indent-offset (and (boundp 'scad-ts-indent-offset)
+                                scad-ts-indent-offset))
          (format-plists scad-prettify-format-plists)
          (use-parser (and format-plists (scad-prettify--openscad-parser)))
          (result (with-temp-buffer
                    (insert-buffer-substring buff)
-                   (let ((scad-mode-hook nil))
-                     (scad-mode)
-                     (hack-local-variables)
-                     (setq-local scad-prettify-format-plists format-plists)
-                     (when use-parser
-                       (treesit-parser-create 'openscad))
-                     (let ((indent-tabs-mode nil)
-                           (inhibit-message t))
-                       (scad-prettify--format-by-regex)
-                       (run-hooks 'scad-prettify-formatters)))
+                   (delay-mode-hooks (funcall mode))
+                   (hack-local-variables)
+                   (when (and (eq mode 'scad-ts-mode) ts-indent-offset)
+                     (setq-local scad-ts-indent-offset ts-indent-offset))
+                   (setq-local scad-prettify-format-plists format-plists)
+                   (when (and use-parser
+                              (not (scad-prettify--openscad-parser)))
+                     (treesit-parser-create 'openscad))
+                   (let ((indent-tabs-mode nil)
+                         (inhibit-message t))
+                     (scad-prettify--format-by-regex)
+                     (run-hooks 'scad-prettify-formatters))
                    (buffer-string))))
     (unless
         (string= (buffer-substring-no-properties (point-min)

@@ -199,5 +199,107 @@
         (when buffer (kill-buffer buffer))
         (delete-file file)))))
 
+(defconst scad-prettify-test--expression-chain
+  (concat "function f(x) =\n"
+          "  let (a = [x,\n"
+          "            x + 1])\n"
+          "  assert(x > 0\n"
+          "         && x < 10,\n"
+          "         \"range\")\n"
+          "  assert(is_list(a), \"list\")\n"
+          "  [for (side = [-1, 1]) each\n"
+          "    [[side, a[0]],\n"
+          "     [side, a[1]]]];\n")
+  "Function with chained expressions and a list comprehension.")
+
+(ert-deftest scad-prettify-formatting-mode-fallback ()
+  (cl-letf (((symbol-function 'treesit-language-available-p)
+             (lambda (&rest _) nil)))
+    (let ((scad-prettify-formatting-mode 'auto))
+      (should (eq (scad-prettify--formatting-mode) 'scad-mode)))
+    (let ((scad-prettify-formatting-mode 'scad-ts-mode))
+      (should-error (scad-prettify--formatting-mode) :type 'user-error)))
+  (cl-letf (((symbol-function 'treesit-available-p) (lambda () t))
+            ((symbol-function 'treesit-language-available-p)
+             (lambda (&rest _) t))
+            ((symbol-function 'require) (lambda (&rest _) nil)))
+    (let ((scad-prettify-formatting-mode 'auto))
+      (should (eq (scad-prettify--formatting-mode) 'scad-mode))))
+  (let ((scad-prettify-formatting-mode 'scad-mode))
+    (should (eq (scad-prettify--formatting-mode) 'scad-mode))))
+
+(ert-deftest scad-prettify-treesit-expression-chain ()
+  (skip-unless (and (treesit-language-available-p 'openscad)
+                    (require 'scad-ts-mode nil t)))
+  (dolist (mode '(scad-mode scad-ts-mode))
+    (with-temp-buffer
+      (delay-mode-hooks (funcall mode))
+      (insert (replace-regexp-in-string
+               "^[ \t]*\\([^ \t\n]\\)" "                              \\1"
+               scad-prettify-test--expression-chain))
+      (let ((scad-prettify-formatting-mode 'auto))
+        (scad-prettify-buffer)
+        (should (eq major-mode mode))
+        (should (equal (buffer-string) scad-prettify-test--expression-chain))
+        (scad-prettify-buffer)
+        (should (equal (buffer-string) scad-prettify-test--expression-chain))))))
+
+(ert-deftest scad-prettify-treesit-local-offset ()
+  (skip-unless (and (treesit-language-available-p 'openscad)
+                    (require 'scad-ts-mode nil t)))
+  (with-temp-buffer
+    (delay-mode-hooks (scad-ts-mode))
+    (setq-local scad-ts-indent-offset 4)
+    (insert "function f(x) =\nlet (a = x)\na;\n")
+    (let ((scad-prettify-formatting-mode 'auto))
+      (scad-prettify-buffer))
+    (should (equal (buffer-string)
+                   "function f(x) =\n    let (a = x)\n    a;\n"))))
+
+(ert-deftest scad-prettify-project-treesit-expression-chain ()
+  (skip-unless (and (treesit-language-available-p 'openscad)
+                    (require 'scad-ts-mode nil t)))
+  (let* ((input (replace-regexp-in-string
+                 "^[ \t]+" "" scad-prettify-test--expression-chain))
+         (file (make-temp-file "scad-prettify-test-" nil ".scad" input)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'scad-prettify--project-scad-files)
+                   (lambda (_project) (list file))))
+          (let ((scad-prettify-formatting-mode 'auto))
+            (should (equal (scad-prettify--apply-on-every-project-file
+                            nil #'scad-prettify-buffer)
+                           (list file)))
+            (with-temp-buffer
+              (insert-file-contents file)
+              (should (equal (buffer-string)
+                             scad-prettify-test--expression-chain)))
+            (should-not (scad-prettify--apply-on-every-project-file
+                         nil #'scad-prettify-buffer))))
+      (delete-file file))))
+
+(ert-deftest scad-prettify-treesit-ternary-in-arguments ()
+  (skip-unless (and (treesit-language-available-p 'openscad)
+                    (require 'scad-ts-mode nil t)))
+  (let ((expected
+         (concat "module example() {\n"
+                 "  translate([0,\n"
+                 "             0,\n"
+                 "             header_height + (h / 2) +\n"
+                 "             (show_ai_hat\n"
+                 "              ? ai_hat_header_height\n"
+                 "              : 0)]) {\n"
+                 "    if (show_ai_hat) {\n"
+                 "      ai_hat(center=false);\n"
+                 "    }\n"
+                 "  }\n"
+                 "}\n")))
+    (with-temp-buffer
+      (insert (replace-regexp-in-string "^[ \t]+" "" expected))
+      (let ((scad-prettify-formatting-mode 'scad-ts-mode))
+        (scad-prettify-buffer)
+        (should (equal (buffer-string) expected))
+        (scad-prettify-buffer)
+        (should (equal (buffer-string) expected))))))
+
 (provide 'scad-prettify-test)
 ;;; scad-prettify-test.el ends here
